@@ -44,6 +44,7 @@ let fetchSession: FetchSession = {};
 let mapUpdated = false;
 let lastDataDictionaryCreated = '';
 let dataValues: DataValue[] = [];
+let applyingVisibility = false;
 // @ts-ignore
 let styles = getMapSelectorTheme(config.theme);
 
@@ -80,23 +81,34 @@ export class AtlasPanel extends Component<Props, AtlasPanelState> {
     return true;
   }
 
-  componentDidUpdate() {
+  componentDidUpdate(prevProps: Props, prevState: AtlasPanelState) {
     if (this.state.atlas) {
       this.state.atlas.map.invalidateSize();
       // @ts-ignore
       window.atlas = this.state.atlas;
     }
     this.configureAtlasEditorDisplay();
+    if (prevProps === this.props) {
+      if (
+        prevState.groupFilter !== this.state.groupFilter ||
+        prevState.subGroupFilter !== this.state.subGroupFilter
+      ) {
+        this.setTopologyData();
+        window.setTimeout(() => this.refreshLineVisibility(), 100);
+      }
+      return;
+    }
     if (editFromPanel) {
       editFromPanel = false;
       return;
     }
     if (mapUpdated) {
-      this.setMapFromOptions();
-    } else {
       mapUpdated = false;
+      this.setMapFromOptions();
     }
-    this.setMapView();
+    if (JSON.stringify(prevProps.options.mapView) !== JSON.stringify(this.props.options.mapView)) {
+      this.setMapView();
+    }
     this.setMapTile();
     this.setWeatherTile();
     this.setLegendConfiguration();
@@ -137,6 +149,7 @@ export class AtlasPanel extends Component<Props, AtlasPanelState> {
   setUpdateListeners() {
     const { atlas } = this.state;
     atlas.on('update', () => {
+      if (applyingVisibility) { return; }
       const { mapType } = this.props.options;
       const json        = atlas.getJSON();
       const options     = this.props.options;
@@ -303,27 +316,79 @@ export class AtlasPanel extends Component<Props, AtlasPanelState> {
     return [...subs].map(g => ({ label: g, value: g }));
   }
 
+  private lineMatchesGroupFilter(line: any, selectedParents: string[], selectedSubs: string[]): boolean {
+    const g = line.metadata?.group;
+    const groups: string[] = Array.isArray(g) ? g : (g ? [g] : []);
+    if (groups.length === 0) { return true; }
+    return groups.some((grp) => {
+      if (!grp.includes(':')) {
+        return selectedParents.length === 0 || selectedParents.includes(grp);
+      }
+      const [parent, child] = grp.split(':');
+      const parentMatch = selectedParents.length === 0 || selectedParents.includes(parent);
+      const childMatch  = selectedSubs.length === 0   || selectedSubs.includes(child);
+      return parentMatch && childMatch;
+    });
+  }
+
+  private lineHasCurrentData(line: any): boolean {
+    const targets: string[] = line.metadata?.data_targets;
+    return (
+      Array.isArray(targets) &&
+      targets.length > 0 &&
+      targets.some((t: string) => dataValues.some((dv) => dv.data_target === t))
+    );
+  }
+
+  private topologyIsDisplayed(topology: any): boolean {
+    const { mapType, mapURLs } = this.props.options;
+    if (mapType === 'custom') { return true; }
+    const alias = topology.metadata?.grafana_alias;
+    for (const id in mapURLs) {
+      if (mapURLs[id].name === alias) { return !!mapURLs[id].display; }
+    }
+    return true;
+  }
+
+  private setLineVisibility(line: any, visible: boolean) {
+    const map = this.state.atlas?.map;
+    applyingVisibility = true;
+    try {
+      try { visible ? line.show() : line.hide(); } catch (_) {}
+      if (!map) { return; }
+      Object.keys(line).forEach((key) => {
+        const layer = line[key];
+        if (!layer || typeof layer !== 'object' || typeof layer.getLatLngs !== 'function') { return; }
+        try {
+          const onMap = map.hasLayer(layer);
+          if (visible && !onMap) { map.addLayer(layer); }
+          if (!visible && onMap) { map.removeLayer(layer); }
+        } catch (_) {}
+      });
+    } finally {
+      applyingVisibility = false;
+    }
+  }
+
   applyGroupFilterAdvanced(selectedParents: string[], selectedSubs: string[]) {
     const { atlas } = this.state;
     if (!atlas) { return; }
     for (const t in atlas.topologies) {
+      if (!this.topologyIsDisplayed(atlas.topologies[t])) { continue; }
       atlas.topologies[t].lines.forEach((l: any) => {
-        const g      = l.metadata?.group;
-        const groups: string[] = Array.isArray(g) ? g : (g ? [g] : []);
         const visible =
-          groups.length === 0 ||
-          groups.some((grp) => {
-            if (!grp.includes(':')) {
-              return selectedParents.length === 0 || selectedParents.includes(grp);
-            }
-            const [parent, child] = grp.split(':');
-            const parentMatch = selectedParents.length === 0 || selectedParents.includes(parent);
-            const childMatch  = selectedSubs.length === 0   || selectedSubs.includes(child);
-            return parentMatch && childMatch;
-          });
-        try { visible ? l.show() : l.hide(); } catch (_) {}
+          this.lineHasCurrentData(l) &&
+          this.lineMatchesGroupFilter(l, selectedParents, selectedSubs);
+        this.setLineVisibility(l, visible);
       });
     }
+  }
+
+  refreshLineVisibility() {
+    this.applyGroupFilterAdvanced(
+      this.state.groupFilter.map(v => v.value),
+      this.state.subGroupFilter.map(v => v.value),
+    );
   }
 
   setLegendConfiguration() {
@@ -454,25 +519,21 @@ private buildTooltipHtml(
     const legendMin = atlas.legends?.lines?.min;
     const legendMax = atlas.legends?.lines?.max;
 
+    const selectedParents = this.state.groupFilter.map(v => v.value);
+    const selectedSubs    = this.state.subGroupFilter.map(v => v.value);
+
     for (const t in atlas.topologies) {
+      const topologyShown = this.topologyIsDisplayed(atlas.topologies[t]);
       atlas.topologies[t].lines.forEach((line: any) => {
         line.min = legendMin;
         line.max = legendMax;
 
-        const lineDataTargets: string[] = line.metadata?.data_targets;
-        const hasCurrentData =
-          Array.isArray(lineDataTargets) &&
-          lineDataTargets.length > 0 &&
-          lineDataTargets.some((target: string) =>
-            dataValues.some((dv) => dv.data_target === target)
-          );
+        const visible =
+          this.lineHasCurrentData(line) &&
+          this.lineMatchesGroupFilter(line, selectedParents, selectedSubs);
 
-        if (!hasCurrentData) {
-          try { line.hide(); } catch (_) {}
-          return;
-        } else {
-          try { line.show(); } catch (_) {}
-        }
+        if (topologyShown) { this.setLineVisibility(line, visible); }
+        if (!visible) { return; }
 
         const dataTarget  = line.dataTarget;
         const criteria    = line.colorCriteria || 'now';
@@ -745,8 +806,9 @@ private buildTooltipHtml(
               <Select
                 onChange={(selectedValues) => {
                   const selected = (selectedValues as Array<{ label: string; value: string }>) || [];
-                  this.setState({ groupFilter: selected, subGroupFilter: [] });
-                  this.applyGroupFilterAdvanced(selected.map(v => v.value), []);
+                  this.setState({ groupFilter: selected, subGroupFilter: [] }, () => {
+                    this.applyGroupFilterAdvanced(selected.map(v => v.value), []);
+                  });
                 }}
                 isMulti
                 placeholder="Select group…"
@@ -759,11 +821,12 @@ private buildTooltipHtml(
                   <Select
                     onChange={(selectedValues) => {
                       const selected = (selectedValues as Array<{ label: string; value: string }>) || [];
-                      this.setState({ subGroupFilter: selected });
-                      this.applyGroupFilterAdvanced(
-                        groupFilter.map(v => v.value),
-                        selected.map(v => v.value),
-                      );
+                      this.setState({ subGroupFilter: selected }, () => {
+                        this.applyGroupFilterAdvanced(
+                          this.state.groupFilter.map(v => v.value),
+                          selected.map(v => v.value),
+                        );
+                      });
                     }}
                     isMulti
                     placeholder="Select subgroup…"

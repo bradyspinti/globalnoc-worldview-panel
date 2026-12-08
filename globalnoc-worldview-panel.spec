@@ -1,5 +1,5 @@
 Name: globalnoc-worldview-panel
-Version: 1.2.6
+Version: 1.2.7
 Release: 1%{?dist}
 Summary: Network Map Panel For Grafana
 
